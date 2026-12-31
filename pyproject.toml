@@ -1,2 +1,11 @@
+[project]
+name = "ff-ob56-jwt-api"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "requests==2.32.4",
+    "pycryptodome==3.23.0",
+]
+
 [tool.vercel]
-entrypoint = "api.ffjwt:handler"
+entrypoint = "api.ffjwt:app"
