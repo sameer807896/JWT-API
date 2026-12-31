@@ -34,8 +34,7 @@ import struct
 import time
 import uuid
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs
 
 import requests
 import urllib3
@@ -575,84 +574,91 @@ def generate_token(uid, password):
 
 
 # ---------------------------------------------------------------------------
-# Vercel HTTP handler
+# Vercel Python runtime entrypoint: WSGI app (api.ffjwt:app)
 # ---------------------------------------------------------------------------
-class handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+_REASONS = {
+    200: "200 OK",
+    400: "400 Bad Request",
+    401: "401 Unauthorized",
+    403: "403 Forbidden",
+    404: "404 Not Found",
+    405: "405 Method Not Allowed",
+    429: "429 Too Many Requests",
+    500: "500 Internal Server Error",
+    502: "502 Bad Gateway",
+}
 
-    def log_message(self, fmt, *args):
-        pass
 
-    def _send(self, status, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
+def _wsgi_response(start_response, status, obj):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    headers = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Headers", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Cache-Control", "no-store"),
+    ]
+    start_response(_REASONS.get(status, f"{status} Error"), headers)
+    return [body]
+
+
+def _read_creds(environ):
+    method = (environ.get("REQUEST_METHOD") or "GET").upper()
+    params = parse_qs(environ.get("QUERY_STRING") or "")
+    uid = (params.get("uid") or params.get("UID") or [""])[0].strip()
+    password = (params.get("password") or params.get("pass") or params.get("pw") or [""])[0]
+    if method == "POST":
         try:
-            self.wfile.write(body)
-        except Exception:
-            pass
-
-    def do_OPTIONS(self):
-        self._send(200, {"ok": True})
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
-        uid = (params.get("uid") or params.get("UID") or [""])[0].strip()
-        password = (params.get("password") or params.get("pass") or params.get("pw") or [""])[0]
-        if not uid and not password:
-            self._send(200, {
-                "status": "ok",
-                "service": "ff-ob56-vercel-jwt-api",
-                "usage": "GET /api/token?uid=<guest_uid>&password=<guest_password>",
-                "release_version": DEFAULT_RELEASE_VERSION,
-            })
-            return
-        result, status = generate_token(uid, password)
-        self._send(status, result)
-
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(environ.get("CONTENT_LENGTH") or 0)
         except ValueError:
             length = 0
-        raw = self.rfile.read(length) if length > 0 else b""
-        uid = ""
-        password = ""
-        ctype = (self.headers.get("Content-Type") or "").lower()
+        raw = environ["wsgi.input"].read(length) if length > 0 else b""
+        ctype = (environ.get("CONTENT_TYPE") or "").lower()
         if "application/json" in ctype:
             try:
                 j = json.loads(raw.decode("utf-8", "replace") or "{}")
                 if isinstance(j, dict):
-                    uid = str(j.get("uid") or j.get("UID") or "").strip()
-                    password = str(j.get("password") or j.get("pass") or j.get("pw") or "")
+                    uid = uid or str(j.get("uid") or j.get("UID") or "").strip()
+                    password = password or str(j.get("password") or j.get("pass") or j.get("pw") or "")
             except Exception:
                 pass
         else:
             try:
                 form = parse_qs(raw.decode("utf-8", "replace"))
-                uid = (form.get("uid") or [""])[0].strip()
-                password = (form.get("password") or form.get("pass") or form.get("pw") or [""])[0]
+                uid = uid or (form.get("uid") or [""])[0].strip()
+                password = password or (form.get("password") or form.get("pass") or form.get("pw") or [""])[0]
             except Exception:
                 pass
-        q = parse_qs(parsed.query)
-        if not uid:
-            uid = (q.get("uid") or [""])[0].strip()
-        if not password:
-            password = (q.get("password") or q.get("pass") or q.get("pw") or [""])[0]
+    return uid, password
+
+
+def app(environ, start_response):
+    method = (environ.get("REQUEST_METHOD") or "GET").upper()
+    if method == "OPTIONS":
+        return _wsgi_response(start_response, 200, {"ok": True})
+    if method not in ("GET", "POST", "HEAD"):
+        return _wsgi_response(start_response, 405, {"status": "error", "message": "method not allowed"})
+    try:
+        uid, password = _read_creds(environ)
+    except Exception as e:
+        return _wsgi_response(start_response, 400, {"status": "error", "message": f"bad request: {type(e).__name__}"})
+    if not uid and not password:
+        return _wsgi_response(start_response, 200, {
+            "status": "ok",
+            "service": "ff-ob56-vercel-jwt-api",
+            "usage": "GET /api/token?uid=<guest_uid>&password=<guest_password>",
+            "release_version": DEFAULT_RELEASE_VERSION,
+        })
+    try:
         result, status = generate_token(uid, password)
-        self._send(status, result)
+    except Exception as e:
+        result, status = {"status": "error", "message": f"internal error: {type(e).__name__}: {str(e)[:120]}"}, 500
+    return _wsgi_response(start_response, status, result)
 
 
 if __name__ == "__main__":
-    from http.server import ThreadingHTTPServer
+    from wsgiref.simple_server import make_server
     port = int(os.environ.get("PORT", "8787"))
     print(f"ffjwt local server on http://127.0.0.1:{port}/api/token")
-    ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+    make_server("127.0.0.1", port, app).serve_forever()
